@@ -67,6 +67,11 @@ class Metrics {
     std::atomic<uint64_t> rdb_restore_backpressure_wait_cycles{0};
     std::atomic<uint64_t> rdb_last_restore_aux_load_duration_ms{0};
 
+    // Multi-master merge loads: index schemas kept with their content, and
+    // index schemas built again from the keys.
+    uint64_t mm_merge_indexes_kept_cnt{0};
+    uint64_t mm_merge_indexes_rebuilt_cnt{0};
+
     // FT.INTERNAL_UPDATE error handling metrics
     std::atomic<uint64_t> ft_internal_update_parse_failures_cnt{0};
     std::atomic<uint64_t> ft_internal_update_process_failures_cnt{0};

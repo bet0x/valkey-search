@@ -291,10 +291,13 @@ class IndexSchema : public KeyspaceEventSubscription,
       const google::protobuf::Any &metadata);
   absl::Status ValidateIndex() const;
 
+  // With skip_index_data, only the definition loads: the index content is
+  // skipped, as with the skip-rdb-load option.
   static absl::StatusOr<std::shared_ptr<IndexSchema>> LoadFromRDB(
       ValkeyModuleCtx *ctx, vmsdk::ThreadPool *mutations_thread_pool,
       std::unique_ptr<data_model::IndexSchema> index_schema_proto,
-      SupplementalContentIter &&supplemental_iter);
+      SupplementalContentIter &&supplemental_iter,
+      bool skip_index_data = false);
 
   bool IsInDB(int db_num) const override { return db_num_ == db_num; }
   bool IsInCurrentDB(ValkeyModuleCtx *ctx) const override;

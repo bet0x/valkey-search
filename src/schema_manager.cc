@@ -787,6 +787,18 @@ void SchemaManager::OnSwapDB(ValkeyModuleSwapDbInfo *swap_db_info) {
   }
 }
 
+namespace {
+
+// A multi-master server that sends a keyspace notification for each key that
+// a merge changes has the MERGING flag.
+bool ServerSendsMergeNotifications() {
+  return ValkeyModule_GetContextFlagsAll != nullptr &&
+         (ValkeyModule_GetContextFlagsAll() & VALKEYMODULE_CTX_FLAGS_MERGING) !=
+             0;
+}
+
+}  // namespace
+
 void SchemaManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
   // Only in replication do we stage the changes first, before applying
   // them.
@@ -801,7 +813,13 @@ void SchemaManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
   staging_indices_due_to_repl_load_ = true;
   merge_load_ = (ValkeyModule_GetContextFlags(ctx) &
                  VALKEYMODULE_CTX_FLAGS_MERGE_LOADING) != 0;
-  if (merge_load_.Get()) {
+  merge_notifies_ = merge_load_.Get() && ServerSendsMergeNotifications();
+  merge_load_failed_ = false;
+  if (merge_notifies_.Get()) {
+    VMSDK_LOG(NOTICE, ctx)
+        << "The replication load merges into the local data and the server "
+           "notifies each key that the merge changes, local indices stay";
+  } else if (merge_load_.Get()) {
     VMSDK_LOG(NOTICE, ctx) << "The replication load merges into the local "
                               "data, indices will be built again at its end";
   }
@@ -819,13 +837,19 @@ SchemaManager::MMStamp StampOf(const data_model::IndexSchema &proto) {
 
 }  // namespace
 
-// A multi-master full sync merges the loaded data into the local data, so
-// neither the local index content nor the loaded one matches the keys. For each
-// index name, the definition or the drop with the highest stamp wins (a local
-// definition wins a tie), on each node the same. Each definition that wins is
-// built again from the keys (a backfill, as FT.CREATE); the backfill runs from
-// the cron, after the end of the merge.
-void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
+// A multi-master full sync merges the loaded data into the local data, so the
+// loaded index content does not match the keys (the load keeps only the
+// definitions). For each index name, the definition or the drop with the
+// highest stamp wins (a local definition wins a tie), on each node the same.
+// If the server notifies each key that the merge changes, a local index whose
+// definition wins stays as it is and gets these notifications. Each other
+// definition that wins is built again from the keys (a backfill, as
+// FT.CREATE; it runs from the cron, after the end of the merge): a new or
+// changed definition, a local index that is still in backfill, a database with
+// a newer flush from the peer, and all after a failed load or from a server
+// without the notifications. Return the names of the indexes that stay.
+absl::flat_hash_set<SchemaManager::MMKey> SchemaManager::ApplyMergeLoad(
+    ValkeyModuleCtx *ctx) {
   struct Choice {
     MMStamp stamp;
     std::unique_ptr<data_model::IndexSchema> definition;
@@ -870,11 +894,33 @@ void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
   }
   auto staged_flushed = std::move(staged_mm_flushed_.Get());
   staged_mm_flushed_ = absl::flat_hash_map<int32_t, uint64_t>();
+  absl::flat_hash_set<int32_t> flush_raised;
   for (const auto &[db_num, clock] : staged_flushed) {
     auto &flushed = mm_flushed_[db_num];
+    if (clock > flushed) {
+      flush_raised.insert(db_num);
+    }
     flushed = std::max(flushed, clock);
   }
+  absl::flat_hash_set<MMKey> kept;
+  if (merge_notifies_.Get() && !merge_load_failed_.Get() &&
+      !flush_raised.contains(-1)) {
+    for (const auto &[key, choice] : winners) {
+      if (choice.loaded || choice.definition == nullptr ||
+          flush_raised.contains(static_cast<int32_t>(key.first)) ||
+          choice.stamp.clock <= MMFlushClock(static_cast<int>(key.first))) {
+        continue;
+      }
+      auto schema = LookupInternal(key.first, key.second);
+      if (schema.ok() && !schema.value()->IsBackfillInProgress()) {
+        kept.insert(key);
+      }
+    }
+  }
   for (const auto &[db_num, name] : local_names) {
+    if (kept.contains(MMKey(db_num, name))) {
+      continue;
+    }
     auto old_schema = RemoveIndexSchemaInternal(db_num, name);
     if (old_schema.ok()) {
       ValkeySearch::Instance().ScheduleUtilityTask(
@@ -884,6 +930,9 @@ void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
   mm_dropped_.clear();
   size_t built = 0, loaded = 0, dropped = 0, flushed = 0;
   for (auto &[key, choice] : winners) {
+    if (kept.contains(key)) {
+      continue;
+    }
     if (choice.stamp.clock <= MMFlushClock(static_cast<int>(key.first))) {
       ++flushed;
       continue;
@@ -906,19 +955,26 @@ void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
       ++loaded;
     }
   }
-  VMSDK_LOG(NOTICE, ctx) << "Merge load: " << built
+  Metrics::GetStats().mm_merge_indexes_kept_cnt += kept.size();
+  Metrics::GetStats().mm_merge_indexes_rebuilt_cnt += built;
+  VMSDK_LOG(NOTICE, ctx) << "Merge load: " << kept.size()
+                         << " index schemas stay, " << built
                          << " index schemas are built again (" << loaded
                          << " with the definition of the peer), " << dropped
                          << " dropped names, " << flushed
                          << " names older than a flush";
   staging_indices_due_to_repl_load_ = false;
   merge_load_ = false;
+  merge_notifies_ = false;
+  merge_load_failed_ = false;
+  return kept;
 }
 
 void SchemaManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
   absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  absl::flat_hash_set<MMKey> kept;
   if (staging_indices_due_to_repl_load_.Get() && merge_load_.Get()) {
-    ApplyMergeLoad(ctx);
+    kept = ApplyMergeLoad(ctx);
   } else if (staging_indices_due_to_repl_load_.Get()) {
     // Perform swap of staged schemas to main schemas. Note that no merge
     // occurs here, since for RDB load we are guaranteed that the new state
@@ -943,7 +999,9 @@ void SchemaManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
 
   for (const auto &[db_num, inner_map] : db_to_index_schemas_) {
     for (const auto &[name, schema] : inner_map) {
-      schema->OnLoadingEnded(ctx);
+      if (!kept.contains(MMKey(db_num, name))) {
+        schema->OnLoadingEnded(ctx);
+      }
     }
   }
 }
@@ -1240,11 +1298,14 @@ absl::Status SchemaManager::LoadIndex(
   // Load the index schema into memory
   auto index_schema_pb = std::unique_ptr<data_model::IndexSchema>(
       section->release_index_schema_contents());
-  VMSDK_ASSIGN_OR_RETURN(auto index_schema,
-                         IndexSchema::LoadFromRDB(ctx, mutations_thread_pool_,
-                                                  std::move(index_schema_pb),
-                                                  std::move(supplemental_iter)),
-                         _ << "Failed to load index schema from RDB!");
+  bool definition_only =
+      staging_indices_due_to_repl_load_.Get() && merge_load_.Get();
+  VMSDK_ASSIGN_OR_RETURN(
+      auto index_schema,
+      IndexSchema::LoadFromRDB(ctx, mutations_thread_pool_,
+                               std::move(index_schema_pb),
+                               std::move(supplemental_iter), definition_only),
+      _ << "Failed to load index schema from RDB!");
   int db_num = index_schema->GetDBNum();
   const std::string &name = index_schema->GetName();
 
@@ -1324,9 +1385,11 @@ void SchemaManager::OnLoadingCallback(ValkeyModuleCtx *ctx,
 }
 
 // A failed merge load keeps the keys that it merged, so the indices are built
-// again as after a merge load that ended. Other failed loads are unchanged.
+// again as after a merge load that ended, all of them (the state of the merge
+// is not known). Other failed loads are unchanged.
 void SchemaManager::OnLoadingFailed(ValkeyModuleCtx *ctx) {
   if (staging_indices_due_to_repl_load_.Get() && merge_load_.Get()) {
+    merge_load_failed_ = true;
     OnLoadingEnded(ctx);
   }
 }
@@ -1442,6 +1505,16 @@ static vmsdk::info_field::Integer number_of_indexes(
         pending = total > completed ? total - completed : 0;
       }
       return SchemaManager::Instance().GetNumberOfIndexSchemas() + pending;
+    }));
+static vmsdk::info_field::Integer mm_merge_indexes_kept(
+    "index_stats", "mm_merge_indexes_kept",
+    vmsdk::info_field::IntegerBuilder().App().Computed([]() -> long long {
+      return Metrics::GetStats().mm_merge_indexes_kept_cnt;
+    }));
+static vmsdk::info_field::Integer mm_merge_indexes_rebuilt(
+    "index_stats", "mm_merge_indexes_rebuilt",
+    vmsdk::info_field::IntegerBuilder().App().Computed([]() -> long long {
+      return Metrics::GetStats().mm_merge_indexes_rebuilt_cnt;
     }));
 static vmsdk::info_field::Integer number_of_attributes(
     "index_stats", "number_of_attributes",

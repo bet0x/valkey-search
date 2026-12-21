@@ -206,10 +206,15 @@ class SchemaManager {
   vmsdk::MainThreadAccessGuard<bool> staging_indices_due_to_repl_load_ = false;
   // The replication load merges into the local data (multi-master).
   vmsdk::MainThreadAccessGuard<bool> merge_load_ = false;
-  void ApplyMergeLoad(ValkeyModuleCtx *ctx)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
+  // The server of the merge load sends a keyspace notification for each key
+  // that the merge changes (VALKEYMODULE_CTX_FLAGS_MERGING).
+  vmsdk::MainThreadAccessGuard<bool> merge_notifies_ = false;
+  // The merge load failed.
+  vmsdk::MainThreadAccessGuard<bool> merge_load_failed_ = false;
 
   using MMKey = std::pair<uint32_t, std::string>;
+  absl::flat_hash_set<MMKey> ApplyMergeLoad(ValkeyModuleCtx *ctx)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
   // Multi-master: the FT.DROPINDEX of each dropped name, until an FT.CREATE
   // with a higher stamp.
   absl::flat_hash_map<MMKey, MMStamp> mm_dropped_

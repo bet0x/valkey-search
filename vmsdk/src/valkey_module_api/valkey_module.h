@@ -205,6 +205,11 @@ typedef struct ValkeyModuleStreamID {
 /* The server loads data that it merges into the local data (multi-master full
  * sync with merge). Set by the multi-master fork of the server only. */
 #define VALKEYMODULE_CTX_FLAGS_MERGE_LOADING (1 << 27)
+/* A multi-master merge changes keys now. Each key that it changes fires a
+ * keyspace notification before its end. A server that has this flag in
+ * ValkeyModule_GetContextFlagsAll() sends these notifications. Set by the
+ * multi-master fork of the server only. */
+#define VALKEYMODULE_CTX_FLAGS_MERGING (1 << 28)
 /* The replica isn't trying to connect to a master and is offline. */
 #define VALKEYMODULE_CTX_FLAGS_REPLICA_IS_OFFLINE (1 << 24)
 

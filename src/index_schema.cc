@@ -2033,7 +2033,7 @@ static absl::Status SkipSupplementalContent(
 absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
     ValkeyModuleCtx *ctx, vmsdk::ThreadPool *mutations_thread_pool,
     std::unique_ptr<data_model::IndexSchema> index_schema_proto,
-    SupplementalContentIter &&supplemental_iter) {
+    SupplementalContentIter &&supplemental_iter, bool skip_index_data) {
   // Select the DB number in the context for subsequent usage.
   int db_num = static_cast<int>(index_schema_proto->db_num());
   if (ValkeyModule_SelectDb(ctx, db_num) != VALKEYMODULE_OK) {
@@ -2043,7 +2043,8 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
   }
 
   // flag to skip loading attributes and indices
-  bool skip_loading_index_data = options::GetSkipIndexLoad().GetValue();
+  bool skip_loading_index_data =
+      skip_index_data || options::GetSkipIndexLoad().GetValue();
   // When skipping index data, create attributes immediately (with empty
   // indexes)
   bool load_attributes_on_create = skip_loading_index_data;
@@ -2068,8 +2069,9 @@ absl::StatusOr<std::shared_ptr<IndexSchema>> IndexSchema::LoadFromRDB(
     rdb_load_sections.Increment();
     VMSDK_ASSIGN_OR_RETURN(auto supplemental_content, supplemental_iter.Next());
     if (skip_loading_index_data) {
-      VMSDK_RETURN_IF_ERROR(
-          SkipSupplementalContent(supplemental_iter, "due to configuration"));
+      VMSDK_RETURN_IF_ERROR(SkipSupplementalContent(
+          supplemental_iter, skip_index_data ? "only the definition is used"
+                                             : "due to configuration"));
     } else {
       switch (supplemental_content->type()) {
         case data_model::SupplementalContentType::
