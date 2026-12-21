@@ -202,6 +202,9 @@ typedef struct ValkeyModuleStreamID {
 #define VALKEYMODULE_CTX_FLAGS_RESP3 (1 << 22)
 /* Valkey is currently async loading database for diskless replication. */
 #define VALKEYMODULE_CTX_FLAGS_ASYNC_LOADING (1 << 23)
+/* The server loads data that it merges into the local data (multi-master full
+ * sync with merge). Set by the multi-master fork of the server only. */
+#define VALKEYMODULE_CTX_FLAGS_MERGE_LOADING (1 << 27)
 /* The replica isn't trying to connect to a master and is offline. */
 #define VALKEYMODULE_CTX_FLAGS_REPLICA_IS_OFFLINE (1 << 24)
 

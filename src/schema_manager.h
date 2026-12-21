@@ -89,6 +89,8 @@ class SchemaManager {
   void OnLoadingEnded(ValkeyModuleCtx *ctx)
       ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
   void OnReplicationLoadStart(ValkeyModuleCtx *ctx);
+  void OnLoadingFailed(ValkeyModuleCtx *ctx)
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
 
   void PerformBackfill(ValkeyModuleCtx *ctx, uint32_t batch_size)
       ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
@@ -176,6 +178,10 @@ class SchemaManager {
       int db_num, absl::string_view name) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
   vmsdk::MainThreadAccessGuard<bool> staging_indices_due_to_repl_load_ = false;
+  // The replication load merges into the local data (multi-master).
+  vmsdk::MainThreadAccessGuard<bool> merge_load_ = false;
+  void ApplyMergeLoad(ValkeyModuleCtx *ctx)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
 
   bool coordinator_enabled_;
 };

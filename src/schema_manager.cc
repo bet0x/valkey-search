@@ -774,11 +774,71 @@ void SchemaManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
   VMSDK_LOG(NOTICE, ctx) << "Staging indices during RDB load due to "
                             "replication, will apply on loading finished";
   staging_indices_due_to_repl_load_ = true;
+  merge_load_ = (ValkeyModule_GetContextFlags(ctx) &
+                 VALKEYMODULE_CTX_FLAGS_MERGE_LOADING) != 0;
+  if (merge_load_.Get()) {
+    VMSDK_LOG(NOTICE, ctx) << "The replication load merges into the local "
+                              "data, indices will be built again at its end";
+  }
+}
+
+// A multi-master full sync merges the loaded data into the local data, so
+// neither the local index content nor the loaded one matches the keys. Keep the
+// local index definitions, add the loaded definitions that this node does not
+// have, and build all indices again from the keys (a backfill, as FT.CREATE).
+// The backfill runs from the cron, after the end of the merge.
+void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
+  std::vector<std::unique_ptr<data_model::IndexSchema>> to_create;
+  std::vector<std::pair<int, std::string>> local_names;
+  for (const auto &[db_num, inner_map] : db_to_index_schemas_) {
+    for (const auto &[name, schema] : inner_map) {
+      local_names.emplace_back(db_num, name);
+      to_create.push_back(schema->ToProto());
+    }
+  }
+  auto staged = std::move(staged_db_to_index_schemas_.Get());
+  staged_db_to_index_schemas_ = absl::flat_hash_map<
+      uint32_t,
+      absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
+  size_t adopted = 0;
+  for (auto &[db_num, inner_map] : staged) {
+    for (auto &[name, schema] : inner_map) {
+      if (!LookupInternal(db_num, name).ok()) {
+        to_create.push_back(schema->ToProto());
+        ++adopted;
+      }
+      schema->MarkAsDestructing();
+      ValkeySearch::Instance().ScheduleUtilityTask(
+          [s = std::move(schema)]() mutable { s.reset(); });
+    }
+  }
+  for (const auto &[db_num, name] : local_names) {
+    auto old_schema = RemoveIndexSchemaInternal(db_num, name);
+    if (old_schema.ok()) {
+      ValkeySearch::Instance().ScheduleUtilityTask(
+          [s = std::move(old_schema.value())]() mutable { s.reset(); });
+    }
+  }
+  for (const auto &proto : to_create) {
+    auto status = CreateIndexSchemaInternal(ctx, *proto);
+    if (!status.ok()) {
+      VMSDK_LOG(WARNING, ctx) << "Unable to build index schema "
+                              << vmsdk::config::RedactIfNeeded(proto->name())
+                              << " again after a merge: " << status.message();
+    }
+  }
+  VMSDK_LOG(NOTICE, ctx) << "Merge load: " << local_names.size()
+                         << " local and " << adopted
+                         << " loaded index schemas are built again";
+  staging_indices_due_to_repl_load_ = false;
+  merge_load_ = false;
 }
 
 void SchemaManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
   absl::MutexLock lock(&db_to_index_schemas_mutex_);
-  if (staging_indices_due_to_repl_load_.Get()) {
+  if (staging_indices_due_to_repl_load_.Get() && merge_load_.Get()) {
+    ApplyMergeLoad(ctx);
+  } else if (staging_indices_due_to_repl_load_.Get()) {
     // Perform swap of staged schemas to main schemas. Note that no merge
     // occurs here, since for RDB load we are guaranteed that the new state
     // is not applied incrementally.
@@ -948,6 +1008,17 @@ void SchemaManager::OnLoadingCallback(ValkeyModuleCtx *ctx,
   }
   if (subevent == VALKEYMODULE_SUBEVENT_LOADING_REPL_START) {
     SchemaManager::Instance().OnReplicationLoadStart(ctx);
+  }
+  if (subevent == VALKEYMODULE_SUBEVENT_LOADING_FAILED) {
+    SchemaManager::Instance().OnLoadingFailed(ctx);
+  }
+}
+
+// A failed merge load keeps the keys that it merged, so the indices are built
+// again as after a merge load that ended. Other failed loads are unchanged.
+void SchemaManager::OnLoadingFailed(ValkeyModuleCtx *ctx) {
+  if (staging_indices_due_to_repl_load_.Get() && merge_load_.Get()) {
+    OnLoadingEnded(ctx);
   }
 }
 
