@@ -118,8 +118,13 @@ absl::Status FTDropIndexCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   VMSDK_RETURN_IF_ERROR(AclPrefixCheck(ctx, acl::KeyAccess::kWrite,
                                        index_schema->GetKeyPrefixes()));
 
+  auto mm_stamp = SchemaManager::LocalMMStamp(ctx);
   VMSDK_RETURN_IF_ERROR(SchemaManager::Instance().RemoveIndexSchema(
       ValkeyModule_GetSelectedDb(ctx), index_schema_name));
+  if (mm_stamp.has_value()) {
+    SchemaManager::Instance().RecordMMDrop(ValkeyModule_GetSelectedDb(ctx),
+                                           index_schema_name, *mm_stamp);
+  }
 
   // directly handle reply in standalone mode
   // let fanout operation handle reply in cluster mode
@@ -146,7 +151,9 @@ absl::Status FTDropIndexCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   // Replicate FT.DROPINDEX only for CMD clusters (no coordinator),
   // CME clusters (with coordinator) use FT.INTERNAL_UPDATE for replication with
   // metadata versioning
-  if (!options::GetUseCoordinator().GetValue()) {
+  if (mm_stamp.has_value()) {
+    ReplicateMMIndex(ctx, kMMIndexDrop, *mm_stamp, argv + 1, 1);
+  } else if (!options::GetUseCoordinator().GetValue()) {
     ValkeyModule_ReplicateVerbatim(ctx);
   }
   return absl::OkStatus();

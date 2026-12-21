@@ -39,12 +39,14 @@
 #include "src/rdb_section.pb.h"
 #include "src/rdb_serialization.h"
 #include "src/valkey_search.h"
+#include "src/valkey_search_options.h"
 #include "vmsdk/src/info.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/managed_pointers.h"
 #include "vmsdk/src/module_config.h"
 #include "vmsdk/src/status/status_macros.h"
 #include "vmsdk/src/thread_pool.h"
+#include "vmsdk/src/type_conversions.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
 namespace valkey_search {
@@ -131,6 +133,23 @@ SchemaManager::SchemaManager(
               [this](ValkeyModuleCtx *ctx, int when) {
                 return this->GetMinVersion();
               }});
+  RegisterRDBCallback(
+      data_model::RDB_SECTION_MM_DROPPED_INDEXES,
+      RDBSectionCallbacks{
+          .load = [this](ValkeyModuleCtx *ctx,
+                         std::unique_ptr<data_model::RDBSection> section,
+                         SupplementalContentIter &&iter) -> absl::Status {
+            return LoadMMDropped(ctx, std::move(section), std::move(iter));
+          },
+          .save = [this](ValkeyModuleCtx *ctx, SafeRDB *rdb, int when)
+              -> absl::Status { return SaveMMDropped(ctx, rdb, when); },
+          .section_count = [this](ValkeyModuleCtx *ctx, int when) -> int {
+            return MMDroppedSectionCount();
+          },
+          .minimum_semantic_version = [](ValkeyModuleCtx *ctx, int when)
+              -> absl::StatusOr<vmsdk::ValkeyVersion> {
+            return vmsdk::ValkeyVersion(0);
+          }});
   if (coordinator_enabled) {
     coordinator::MetadataManager::Instance().RegisterType(
         kSchemaManagerMetadataTypeName, ComputeFingerprint,
@@ -782,35 +801,66 @@ void SchemaManager::OnReplicationLoadStart(ValkeyModuleCtx *ctx) {
   }
 }
 
+namespace {
+
+SchemaManager::MMStamp StampOf(const IndexSchema &schema) {
+  return SchemaManager::MMStamp{schema.GetMMClock(), schema.GetMMOrigin()};
+}
+
+SchemaManager::MMStamp StampOf(const data_model::IndexSchema &proto) {
+  return SchemaManager::MMStamp{proto.mm_clock(), proto.mm_origin()};
+}
+
+}  // namespace
+
 // A multi-master full sync merges the loaded data into the local data, so
-// neither the local index content nor the loaded one matches the keys. Keep the
-// local index definitions, add the loaded definitions that this node does not
-// have, and build all indices again from the keys (a backfill, as FT.CREATE).
-// The backfill runs from the cron, after the end of the merge.
+// neither the local index content nor the loaded one matches the keys. For each
+// index name, the definition or the drop with the highest stamp wins (a local
+// definition wins a tie), on each node the same. Each definition that wins is
+// built again from the keys (a backfill, as FT.CREATE); the backfill runs from
+// the cron, after the end of the merge.
 void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
-  std::vector<std::unique_ptr<data_model::IndexSchema>> to_create;
-  std::vector<std::pair<int, std::string>> local_names;
+  struct Choice {
+    MMStamp stamp;
+    std::unique_ptr<data_model::IndexSchema> definition;
+    bool loaded{false};
+  };
+  absl::flat_hash_map<MMKey, Choice> winners;
+  auto offer = [&winners](MMKey key, MMStamp stamp,
+                          std::unique_ptr<data_model::IndexSchema> definition,
+                          bool loaded) {
+    auto it = winners.find(key);
+    if (it != winners.end() && !(it->second.stamp < stamp)) {
+      return;
+    }
+    winners[key] = Choice{std::move(stamp), std::move(definition), loaded};
+  };
+  std::vector<MMKey> local_names;
   for (const auto &[db_num, inner_map] : db_to_index_schemas_) {
     for (const auto &[name, schema] : inner_map) {
       local_names.emplace_back(db_num, name);
-      to_create.push_back(schema->ToProto());
+      offer(MMKey(db_num, name), StampOf(*schema), schema->ToProto(), false);
     }
+  }
+  for (const auto &[key, stamp] : mm_dropped_) {
+    offer(key, stamp, nullptr, false);
   }
   auto staged = std::move(staged_db_to_index_schemas_.Get());
   staged_db_to_index_schemas_ = absl::flat_hash_map<
       uint32_t,
       absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
-  size_t adopted = 0;
   for (auto &[db_num, inner_map] : staged) {
     for (auto &[name, schema] : inner_map) {
-      if (!LookupInternal(db_num, name).ok()) {
-        to_create.push_back(schema->ToProto());
-        ++adopted;
-      }
+      offer(MMKey(db_num, name), StampOf(*schema), schema->ToProto(), true);
       schema->MarkAsDestructing();
       ValkeySearch::Instance().ScheduleUtilityTask(
           [s = std::move(schema)]() mutable { s.reset(); });
     }
+  }
+  auto staged_dropped = std::move(staged_mm_dropped_.Get());
+  staged_mm_dropped_ = absl::flat_hash_map<MMKey, MMStamp>();
+  for (const auto &[key, stamp] : staged_dropped) {
+    offer(key, stamp, nullptr, true);
   }
   for (const auto &[db_num, name] : local_names) {
     auto old_schema = RemoveIndexSchemaInternal(db_num, name);
@@ -819,17 +869,31 @@ void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
           [s = std::move(old_schema.value())]() mutable { s.reset(); });
     }
   }
-  for (const auto &proto : to_create) {
-    auto status = CreateIndexSchemaInternal(ctx, *proto);
+  mm_dropped_.clear();
+  size_t built = 0, loaded = 0, dropped = 0;
+  for (auto &[key, choice] : winners) {
+    if (choice.definition == nullptr) {
+      mm_dropped_[key] = choice.stamp;
+      ++dropped;
+      continue;
+    }
+    auto status = CreateIndexSchemaInternal(ctx, *choice.definition);
     if (!status.ok()) {
-      VMSDK_LOG(WARNING, ctx) << "Unable to build index schema "
-                              << vmsdk::config::RedactIfNeeded(proto->name())
-                              << " again after a merge: " << status.message();
+      VMSDK_LOG(WARNING, ctx)
+          << "Unable to build index schema "
+          << vmsdk::config::RedactIfNeeded(choice.definition->name())
+          << " again after a merge: " << status.message();
+      continue;
+    }
+    ++built;
+    if (choice.loaded) {
+      ++loaded;
     }
   }
-  VMSDK_LOG(NOTICE, ctx) << "Merge load: " << local_names.size()
-                         << " local and " << adopted
-                         << " loaded index schemas are built again";
+  VMSDK_LOG(NOTICE, ctx) << "Merge load: " << built
+                         << " index schemas are built again (" << loaded
+                         << " with the definition of the peer), " << dropped
+                         << " dropped names";
   staging_indices_due_to_repl_load_ = false;
   merge_load_ = false;
 }
@@ -853,6 +917,8 @@ void SchemaManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
     staged_db_to_index_schemas_ = absl::flat_hash_map<
         uint32_t,
         absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
+    mm_dropped_ = std::move(staged_mm_dropped_.Get());
+    staged_mm_dropped_ = absl::flat_hash_map<MMKey, MMStamp>();
     staging_indices_due_to_repl_load_ = false;
   }
 
@@ -896,6 +962,139 @@ absl::Status SchemaManager::SaveIndexes(ValkeyModuleCtx *ctx, SafeRDB *rdb,
     for (const auto &[name, schema] : inner_map) {
       VMSDK_RETURN_IF_ERROR(schema->RDBSave(rdb));
     }
+  }
+  return absl::OkStatus();
+}
+
+// The stamp of an FT.CREATE or an FT.DROPINDEX that starts on this node of a
+// multi-master server, else nullopt (other servers, the coordinator, and the
+// writes that a node applies for a peer, a primary or a load: these carry the
+// stamp of their origin).
+std::optional<SchemaManager::MMStamp> SchemaManager::LocalMMStamp(
+    ValkeyModuleCtx *ctx) {
+  if (ValkeyModule_MultiMasterWriteClock == nullptr ||
+      options::GetUseCoordinator().GetValue()) {
+    return std::nullopt;
+  }
+  uint64_t clock = 0;
+  ValkeyModuleString *origin = nullptr;
+  if (ValkeyModule_MultiMasterWriteClock(ctx, &clock, &origin) !=
+      VALKEYMODULE_OK) {
+    return std::nullopt;
+  }
+  MMStamp stamp{clock, std::string(vmsdk::ToStringView(origin))};
+  ValkeyModule_FreeString(ctx, origin);
+  return stamp;
+}
+
+// An FT.CREATE of a peer (or of the AOF or a primary) with its stamp: it
+// replaces a definition of the name with a lower stamp, and is ignored if the
+// definition or the drop of the name has a higher stamp.
+absl::Status SchemaManager::ApplyMMCreate(
+    ValkeyModuleCtx *ctx, const data_model::IndexSchema &index_schema_proto) {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  int db_num = static_cast<int>(index_schema_proto.db_num());
+  const std::string &name = index_schema_proto.name();
+  MMKey key(db_num, name);
+  MMStamp stamp = StampOf(index_schema_proto);
+  auto dropped = mm_dropped_.find(key);
+  if (dropped != mm_dropped_.end() && !(dropped->second < stamp)) {
+    return absl::OkStatus();
+  }
+  auto existing = LookupInternal(db_num, name);
+  if (existing.ok() && !(StampOf(*existing.value()) < stamp)) {
+    return absl::OkStatus();
+  }
+  if (existing.ok()) {
+    auto old_schema = RemoveIndexSchemaInternal(db_num, name);
+    if (old_schema.ok()) {
+      ValkeySearch::Instance().ScheduleUtilityTask(
+          [s = std::move(old_schema.value())]() mutable { s.reset(); });
+    }
+  }
+  mm_dropped_.erase(key);
+  return CreateIndexSchemaInternal(ctx, index_schema_proto);
+}
+
+// An FT.DROPINDEX of a peer (or of the AOF or a primary) with its stamp: it
+// drops a definition of the name with a lower stamp, and is kept so that an
+// older FT.CREATE that comes later does not create the index again.
+absl::Status SchemaManager::ApplyMMDrop(int db_num, absl::string_view name,
+                                        const MMStamp &stamp) {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  auto existing = LookupInternal(db_num, name);
+  if (existing.ok()) {
+    if (!(StampOf(*existing.value()) < stamp)) {
+      return absl::OkStatus();
+    }
+    auto old_schema = RemoveIndexSchemaInternal(db_num, name);
+    if (old_schema.ok()) {
+      ValkeySearch::Instance().ScheduleUtilityTask(
+          [s = std::move(old_schema.value())]() mutable { s.reset(); });
+    }
+  }
+  MMKey key(db_num, std::string(name));
+  auto dropped = mm_dropped_.find(key);
+  if (dropped == mm_dropped_.end() || dropped->second < stamp) {
+    mm_dropped_[key] = stamp;
+  }
+  return absl::OkStatus();
+}
+
+void SchemaManager::RecordMMDrop(int db_num, absl::string_view name,
+                                 const MMStamp &stamp) {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  mm_dropped_[MMKey(db_num, std::string(name))] = stamp;
+}
+
+void SchemaManager::ClearMMDrop(int db_num, absl::string_view name) {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  mm_dropped_.erase(MMKey(db_num, std::string(name)));
+}
+
+int SchemaManager::MMDroppedSectionCount() const {
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  return mm_dropped_.empty() ? 0 : 1;
+}
+
+absl::Status SchemaManager::SaveMMDropped(ValkeyModuleCtx *ctx, SafeRDB *rdb,
+                                          int when) {
+  if (when == VALKEYMODULE_AUX_BEFORE_RDB) {
+    return absl::OkStatus();
+  }
+  data_model::RDBSection section;
+  section.set_type(data_model::RDB_SECTION_MM_DROPPED_INDEXES);
+  section.set_supplemental_count(0);
+  {
+    absl::MutexLock lock(&db_to_index_schemas_mutex_);
+    auto *entries = section.mutable_mm_dropped_indexes_contents();
+    for (const auto &[key, stamp] : mm_dropped_) {
+      auto *entry = entries->add_entries();
+      entry->set_db_num(key.first);
+      entry->set_name(key.second);
+      entry->set_mm_clock(stamp.clock);
+      entry->set_mm_origin(stamp.origin);
+    }
+  }
+  return rdb->SaveStringBuffer(section.SerializeAsString());
+}
+
+absl::Status SchemaManager::LoadMMDropped(
+    ValkeyModuleCtx *ctx, std::unique_ptr<data_model::RDBSection> section,
+    SupplementalContentIter &&supplemental_iter) {
+  SubscribeToServerEventsIfNeeded();
+  absl::flat_hash_map<MMKey, MMStamp> loaded;
+  for (const auto &entry : section->mm_dropped_indexes_contents().entries()) {
+    loaded[MMKey(entry.db_num(), entry.name())] =
+        MMStamp{entry.mm_clock(), entry.mm_origin()};
+  }
+  if (staging_indices_due_to_repl_load_.Get()) {
+    staged_mm_dropped_ = std::move(loaded);
+    return absl::OkStatus();
+  }
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  for (auto &[key, stamp] : loaded) {
+    mm_dropped_[key] = std::move(stamp);
   }
   return absl::OkStatus();
 }

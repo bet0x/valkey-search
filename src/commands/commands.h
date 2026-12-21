@@ -17,6 +17,7 @@
 #include "src/coordinator/client_pool.h"
 #include "src/cursor.h"
 #include "src/query/search.h"
+#include "src/schema_manager.h"
 #include "vmsdk/src/cluster_map.h"
 #include "vmsdk/src/command_parser.h"
 #include "vmsdk/src/thread_pool.h"
@@ -51,12 +52,19 @@ constexpr absl::string_view kAggregateCommand{"FT.AGGREGATE"};
 constexpr absl::string_view kHybridCommand{"FT.HYBRID"};
 constexpr absl::string_view kInternalUpdateCommand{"FT.INTERNAL_UPDATE"};
 constexpr absl::string_view kCursorCommand{"FT.CURSOR"};
+// Multi-master server only: FT.CREATE and FT.DROPINDEX with the stamp of their
+// origin node, as the peers, the replicas and the AOF get them.
+constexpr absl::string_view kMMIndexCommand{"FT._MMINDEX"};
+constexpr absl::string_view kMMIndexCreate{"CREATE"};
+constexpr absl::string_view kMMIndexDrop{"DROP"};
 
 const absl::flat_hash_set<absl::string_view> kCreateCmdPermissions{
     kSearchCategory, kWriteCategory, kFastCategory};
 const absl::flat_hash_set<absl::string_view> kDropIndexCmdPermissions{
     kSearchCategory, kWriteCategory, kFastCategory};
 const absl::flat_hash_set<absl::string_view> kInternalUpdateCmdPermissions{
+    kAdminCategory, kDangerousCategory};
+const absl::flat_hash_set<absl::string_view> kMMIndexCmdPermissions{
     kAdminCategory, kDangerousCategory};
 const absl::flat_hash_set<absl::string_view> kSearchCmdPermissions{
     kSearchCategory, kReadCategory, kSlowCategory};
@@ -95,6 +103,11 @@ absl::Status FTHybridCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
                          int argc);
 absl::Status FTInternalUpdateCmd(ValkeyModuleCtx *ctx,
                                  ValkeyModuleString **argv, int argc);
+absl::Status FTMMIndexCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
+                          int argc);
+void ReplicateMMIndex(ValkeyModuleCtx *ctx, absl::string_view op,
+                      const SchemaManager::MMStamp &stamp,
+                      ValkeyModuleString **args, int nargs);
 absl::Status FTCursorCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
                          int argc);
 absl::Status ShowCursorsCmd(ValkeyModuleCtx *ctx);

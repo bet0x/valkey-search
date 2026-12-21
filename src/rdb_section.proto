@@ -25,6 +25,7 @@ enum RDBSectionType {
   RDB_SECTION_UNSET = 0;
   RDB_SECTION_INDEX_SCHEMA = 1;
   RDB_SECTION_GLOBAL_METADATA = 2;
+  RDB_SECTION_MM_DROPPED_INDEXES = 3;
 }
 
 message RDBSection {
@@ -33,6 +34,7 @@ message RDBSection {
   oneof contents {
     IndexSchema index_schema_contents = 3;
     coordinator.GlobalMetadata global_metadata_contents = 4;
+    MMDroppedIndexes mm_dropped_indexes_contents = 5;
   }
 }
 

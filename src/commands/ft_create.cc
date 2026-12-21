@@ -56,9 +56,19 @@ absl::Status FTCreateCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   index_schema_proto.set_db_num(ValkeyModule_GetSelectedDb(ctx));
   VMSDK_RETURN_IF_ERROR(
       AclPrefixCheck(ctx, acl::KeyAccess::kWrite, index_schema_proto));
+  auto mm_stamp = SchemaManager::LocalMMStamp(ctx);
+  if (mm_stamp.has_value()) {
+    index_schema_proto.set_mm_clock(mm_stamp->clock);
+    index_schema_proto.set_mm_origin(mm_stamp->origin);
+  }
   VMSDK_ASSIGN_OR_RETURN(
       auto new_entry_fingerprint_version,
       SchemaManager::Instance().CreateIndexSchema(ctx, index_schema_proto));
+  if (mm_stamp.has_value()) {
+    SchemaManager::Instance().ClearMMDrop(
+        static_cast<int>(index_schema_proto.db_num()),
+        index_schema_proto.name());
+  }
 
   // directly handle reply in standalone mode
   // let fanout operation handle reply in cluster mode
@@ -86,7 +96,9 @@ absl::Status FTCreateCmd(ValkeyModuleCtx *ctx, ValkeyModuleString **argv,
   // Replicate FT.CREATE only for CMD clusters (no coordinator),
   // CME clusters (with coordinator) use FT.INTERNAL_UPDATE for replication with
   // metadata versioning
-  if (!options::GetUseCoordinator().GetValue()) {
+  if (mm_stamp.has_value()) {
+    ReplicateMMIndex(ctx, kMMIndexCreate, *mm_stamp, argv + 1, argc - 1);
+  } else if (!options::GetUseCoordinator().GetValue()) {
     ValkeyModule_ReplicateVerbatim(ctx);
   }
   return absl::OkStatus();

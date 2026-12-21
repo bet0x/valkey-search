@@ -1615,6 +1615,11 @@ VALKEYMODULE_API int (*ValkeyModule_ScanKey)(ValkeyModuleKey *key,
                                              ValkeyModuleScanKeyCB fn,
                                              void *privdata) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_GetContextFlagsAll)() VALKEYMODULE_ATTR;
+// Multi-master fork of the server only: a new write clock of the node and its
+// origin ID. NULL on other servers.
+VALKEYMODULE_API int (*ValkeyModule_MultiMasterWriteClock)(
+    ValkeyModuleCtx *ctx, uint64_t *clock,
+    ValkeyModuleString **origin_id) VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_GetKeyspaceNotificationFlagsAll)()
     VALKEYMODULE_ATTR;
 VALKEYMODULE_API int (*ValkeyModule_IsSubEventSupported)(
@@ -2146,6 +2151,7 @@ static int ValkeyModule_Init(ValkeyModuleCtx *ctx, const char *name, int ver,
   VALKEYMODULE_GET_API(Scan);
   VALKEYMODULE_GET_API(ScanKey);
   VALKEYMODULE_GET_API(GetContextFlagsAll);
+  VALKEYMODULE_GET_API(MultiMasterWriteClock);
   VALKEYMODULE_GET_API(GetKeyspaceNotificationFlagsAll);
   VALKEYMODULE_GET_API(IsSubEventSupported);
   VALKEYMODULE_GET_API(GetServerVersion);

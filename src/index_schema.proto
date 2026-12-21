@@ -54,6 +54,24 @@ message IndexSchema {
   optional string score_field = 14;
   optional string filter = 15;
   optional uint32 query_timeout_ms = 16;
+  // Multi-master server only: the write clock and the origin ID of the
+  // FT.CREATE of this definition. Of two definitions of one name, the higher
+  // clock wins, the higher origin ID wins a tie. Not set: clock 0.
+  optional uint64 mm_clock = 17;
+  optional string mm_origin = 18;
+}
+
+// Multi-master server only: an FT.DROPINDEX, kept so that an older FT.CREATE
+// of the name from a peer does not create the index again.
+message MMDroppedIndex {
+  uint32 db_num = 1;
+  string name = 2;
+  uint64 mm_clock = 3;
+  string mm_origin = 4;
+}
+
+message MMDroppedIndexes {
+  repeated MMDroppedIndex entries = 1;
 }
 
 

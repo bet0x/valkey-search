@@ -101,6 +101,13 @@ vmsdk::module::Options options = {
                     &vmsdk::CreateCommand<valkey_search::FTInternalUpdateCmd>,
             },
             {
+                .cmd_name = valkey_search::kMMIndexCommand,
+                .permissions = ACLPermissionFormatter(
+                    valkey_search::kMMIndexCmdPermissions),
+                .flags = {vmsdk::module::kWriteFlag, vmsdk::module::kFastFlag},
+                .cmd_func = &vmsdk::CreateCommand<valkey_search::FTMMIndexCmd>,
+            },
+            {
                 .cmd_name = valkey_search::kAggregateCommand,
                 .permissions = ACLPermissionFormatter(
                     valkey_search::kSearchCmdPermissions),

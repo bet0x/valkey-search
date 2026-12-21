@@ -361,6 +361,8 @@ IndexSchema::IndexSchema(ValkeyModuleCtx *ctx,
           index_schema_proto.has_query_timeout_ms()
               ? std::make_optional(index_schema_proto.query_timeout_ms())
               : std::nullopt),
+      mm_clock_(index_schema_proto.mm_clock()),
+      mm_origin_(index_schema_proto.mm_origin()),
       filter_expression_str_(
           index_schema_proto.has_filter() ? index_schema_proto.filter() : ""),
       min_stem_size_(index_schema_proto.min_stem_size() > 0
@@ -1614,6 +1616,10 @@ std::unique_ptr<data_model::IndexSchema> IndexSchema::ToProto() const {
   }
   if (query_timeout_ms_.has_value()) {
     index_schema_proto->set_query_timeout_ms(*query_timeout_ms_);
+  }
+  if (mm_clock_ != 0) {
+    index_schema_proto->set_mm_clock(mm_clock_);
+    index_schema_proto->set_mm_origin(mm_origin_);
   }
 
   auto *stats = index_schema_proto->mutable_stats();

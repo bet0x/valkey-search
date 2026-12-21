@@ -195,6 +195,10 @@ class IndexSchema : public KeyspaceEventSubscription,
 
   inline const std::string &GetName() const { return name_; }
   inline int GetDBNum() const { return db_num_; }
+  // Multi-master: the write clock and origin ID of the FT.CREATE (0 and empty
+  // if not set).
+  inline uint64_t GetMMClock() const { return mm_clock_; }
+  inline const std::string &GetMMOrigin() const { return mm_origin_; }
   inline const std::optional<uint16_t> &GetSingleSlotNumber() const {
     return single_slot_number_;
   }
@@ -544,6 +548,8 @@ class IndexSchema : public KeyspaceEventSubscription,
   uint32_t version_{0};
   bool skip_initial_scan_{false};
   std::optional<uint32_t> query_timeout_ms_;
+  uint64_t mm_clock_{0};
+  std::string mm_origin_;
 
   std::string filter_expression_str_;
   std::unique_ptr<expr::Expression> compiled_filter_;

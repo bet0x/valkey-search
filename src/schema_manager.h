@@ -13,6 +13,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
+#include <utility>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
@@ -132,6 +134,27 @@ class SchemaManager {
   absl::Status ShowIndexSchemas(ValkeyModuleCtx *ctx,
                                 vmsdk::ArgsIterator &itr) const;
 
+  // Multi-master: the write clock and origin ID of an FT.CREATE or an
+  // FT.DROPINDEX. The higher clock wins, the higher origin ID wins a tie.
+  struct MMStamp {
+    uint64_t clock{0};
+    std::string origin;
+    bool operator<(const MMStamp &other) const {
+      return std::tie(clock, origin) < std::tie(other.clock, other.origin);
+    }
+  };
+  static std::optional<MMStamp> LocalMMStamp(ValkeyModuleCtx *ctx);
+  absl::Status ApplyMMCreate(ValkeyModuleCtx *ctx,
+                             const data_model::IndexSchema &index_schema_proto)
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+  absl::Status ApplyMMDrop(int db_num, absl::string_view name,
+                           const MMStamp &stamp)
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+  void RecordMMDrop(int db_num, absl::string_view name, const MMStamp &stamp)
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+  void ClearMMDrop(int db_num, absl::string_view name)
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+
  private:
   absl::Status RemoveAll()
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
@@ -182,6 +205,22 @@ class SchemaManager {
   vmsdk::MainThreadAccessGuard<bool> merge_load_ = false;
   void ApplyMergeLoad(ValkeyModuleCtx *ctx)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
+
+  using MMKey = std::pair<uint32_t, std::string>;
+  // Multi-master: the FT.DROPINDEX of each dropped name, until an FT.CREATE
+  // with a higher stamp.
+  absl::flat_hash_map<MMKey, MMStamp> mm_dropped_
+      ABSL_GUARDED_BY(db_to_index_schemas_mutex_);
+  vmsdk::MainThreadAccessGuard<absl::flat_hash_map<MMKey, MMStamp>>
+      staged_mm_dropped_;
+  absl::Status LoadMMDropped(ValkeyModuleCtx *ctx,
+                             std::unique_ptr<data_model::RDBSection> section,
+                             SupplementalContentIter &&supplemental_iter)
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+  absl::Status SaveMMDropped(ValkeyModuleCtx *ctx, SafeRDB *rdb, int when)
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+  int MMDroppedSectionCount() const
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
 
   bool coordinator_enabled_;
 };
