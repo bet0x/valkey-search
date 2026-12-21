@@ -70,8 +70,17 @@ message MMDroppedIndex {
   string mm_origin = 4;
 }
 
+// Multi-master server only: the clock of the newest FLUSHDB of a database
+// (db_num -1: FLUSHALL). An index definition of the database with a clock that
+// is not higher is dropped, as the keys of the flush.
+message MMFlushedDb {
+  int32 db_num = 1;
+  uint64 mm_clock = 2;
+}
+
 message MMDroppedIndexes {
   repeated MMDroppedIndex entries = 1;
+  repeated MMFlushedDb flushes = 2;
 }
 
 

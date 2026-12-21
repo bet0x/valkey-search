@@ -33,6 +33,7 @@ constexpr char kEventEngine[] = "event_engine";
 
 namespace server_events {
 extern void SubscribeToServerEvents();
+extern void SubscribeToMultiMasterFlush(ValkeyModuleCtx *ctx);
 }
 
 class ValkeySearch {

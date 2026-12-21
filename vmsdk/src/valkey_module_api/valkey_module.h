@@ -518,6 +518,9 @@ typedef void (*ValkeyModuleEventLoopOneShotFunc)(void *user_data);
 #define VALKEYMODULE_EVENT_KEY 17
 #define _VALKEYMODULE_EVENT_NEXT \
   18 /* Next event flag, should be updated if a new event added. */
+// Multi-master fork of the server only (bet0x/valkey): a FLUSHALL or FLUSHDB
+// with a multi-master write clock. Other servers refuse the subscription.
+#define VALKEYMODULE_EVENT_MULTIMASTER_FLUSH 24
 
 typedef struct ValkeyModuleEvent {
   uint64_t id;      /* VALKEYMODULE_EVENT_... defines. */
@@ -579,7 +582,9 @@ static const ValkeyModuleEvent
     ValkeyModuleEvent_ForkChild = {VALKEYMODULE_EVENT_FORK_CHILD, 1},
     ValkeyModuleEvent_EventLoop = {VALKEYMODULE_EVENT_EVENTLOOP, 1},
     ValkeyModuleEvent_Config = {VALKEYMODULE_EVENT_CONFIG, 1},
-    ValkeyModuleEvent_Key = {VALKEYMODULE_EVENT_KEY, 1};
+    ValkeyModuleEvent_Key = {VALKEYMODULE_EVENT_KEY, 1},
+    ValkeyModuleEvent_MultiMasterFlush = {VALKEYMODULE_EVENT_MULTIMASTER_FLUSH,
+                                          1};
 
 /* Those are values that are used for the 'subevent' callback argument. */
 #define VALKEYMODULE_SUBEVENT_PERSISTENCE_RDB_START 0
@@ -658,6 +663,10 @@ static const ValkeyModuleEvent
 #define _VALKEYMODULE_SUBEVENT_SHUTDOWN_NEXT 0
 #define _VALKEYMODULE_SUBEVENT_CRON_LOOP_NEXT 0
 #define _VALKEYMODULE_SUBEVENT_SWAPDB_NEXT 0
+
+#define VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_START 0
+#define VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_END 1
+#define _VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_NEXT 2
 
 /* ValkeyModuleClientInfo flags. */
 #define VALKEYMODULE_CLIENTINFO_FLAG_SSL (1 << 0)
@@ -778,6 +787,18 @@ typedef struct ValkeyModuleSwapDbInfo {
 } ValkeyModuleSwapDbInfoV1;
 
 #define ValkeyModuleSwapDbInfo ValkeyModuleSwapDbInfoV1
+
+#define VALKEYMODULE_MULTIMASTERFLUSHINFO_VERSION 1
+typedef struct ValkeyModuleMultiMasterFlushInfo {
+  uint64_t version; /* Not used since this structure is never passed
+                       from the module to the core right now. Here
+                       for future compatibility. */
+  int32_t dbnum;    /* Flushed database number, -1 for ALL. */
+  int32_t local;    /* 1 if the flush started on this node, else 0. */
+  uint64_t clock;   /* Multi-master write clock of the flush. */
+} ValkeyModuleMultiMasterFlushInfoV1;
+
+#define ValkeyModuleMultiMasterFlushInfo ValkeyModuleMultiMasterFlushInfoV1
 
 #define VALKEYMODULE_CLUSTERINFO_VERSION 1
 typedef struct ValkeyModuleClusterInfo {

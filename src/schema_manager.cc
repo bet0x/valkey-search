@@ -684,8 +684,14 @@ SchemaManager::AccumulateIndexSchemaResults(
   return total_cnt;
 }
 
+// The FLUSHDB events of a multi-master flush of a peer come inside its
+// MULTIMASTER_FLUSH events, which already dropped the older definitions (see
+// OnMultiMasterFlush): a newer definition stays.
 void SchemaManager::OnFlushDBEnded(ValkeyModuleCtx *ctx,
                                    std::optional<int> dbnum) {
+  if (mm_flush_in_progress_.Get()) {
+    return;
+  }
   absl::MutexLock lock(&db_to_index_schemas_mutex_);
   if (dbnum.has_value()) {
     FlushDBIndexSchemas(ctx, *dbnum, /*flush_all=*/false);
@@ -862,6 +868,12 @@ void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
   for (const auto &[key, stamp] : staged_dropped) {
     offer(key, stamp, nullptr, true);
   }
+  auto staged_flushed = std::move(staged_mm_flushed_.Get());
+  staged_mm_flushed_ = absl::flat_hash_map<int32_t, uint64_t>();
+  for (const auto &[db_num, clock] : staged_flushed) {
+    auto &flushed = mm_flushed_[db_num];
+    flushed = std::max(flushed, clock);
+  }
   for (const auto &[db_num, name] : local_names) {
     auto old_schema = RemoveIndexSchemaInternal(db_num, name);
     if (old_schema.ok()) {
@@ -870,8 +882,12 @@ void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
     }
   }
   mm_dropped_.clear();
-  size_t built = 0, loaded = 0, dropped = 0;
+  size_t built = 0, loaded = 0, dropped = 0, flushed = 0;
   for (auto &[key, choice] : winners) {
+    if (choice.stamp.clock <= MMFlushClock(static_cast<int>(key.first))) {
+      ++flushed;
+      continue;
+    }
     if (choice.definition == nullptr) {
       mm_dropped_[key] = choice.stamp;
       ++dropped;
@@ -893,7 +909,8 @@ void SchemaManager::ApplyMergeLoad(ValkeyModuleCtx *ctx) {
   VMSDK_LOG(NOTICE, ctx) << "Merge load: " << built
                          << " index schemas are built again (" << loaded
                          << " with the definition of the peer), " << dropped
-                         << " dropped names";
+                         << " dropped names, " << flushed
+                         << " names older than a flush";
   staging_indices_due_to_repl_load_ = false;
   merge_load_ = false;
 }
@@ -919,6 +936,8 @@ void SchemaManager::OnLoadingEnded(ValkeyModuleCtx *ctx) {
         absl::flat_hash_map<std::string, std::shared_ptr<IndexSchema>>>();
     mm_dropped_ = std::move(staged_mm_dropped_.Get());
     staged_mm_dropped_ = absl::flat_hash_map<MMKey, MMStamp>();
+    mm_flushed_ = std::move(staged_mm_flushed_.Get());
+    staged_mm_flushed_ = absl::flat_hash_map<int32_t, uint64_t>();
     staging_indices_due_to_repl_load_ = false;
   }
 
@@ -997,6 +1016,9 @@ absl::Status SchemaManager::ApplyMMCreate(
   const std::string &name = index_schema_proto.name();
   MMKey key(db_num, name);
   MMStamp stamp = StampOf(index_schema_proto);
+  if (stamp.clock <= MMFlushClock(db_num)) {
+    return absl::OkStatus();
+  }
   auto dropped = mm_dropped_.find(key);
   if (dropped != mm_dropped_.end() && !(dropped->second < stamp)) {
     return absl::OkStatus();
@@ -1052,9 +1074,82 @@ void SchemaManager::ClearMMDrop(int db_num, absl::string_view name) {
   mm_dropped_.erase(MMKey(db_num, std::string(name)));
 }
 
+// The clock of the newest flush of a database (a FLUSHDB of it or a FLUSHALL),
+// 0 if none.
+uint64_t SchemaManager::MMFlushClock(int db_num) const {
+  uint64_t clock = 0;
+  for (int32_t key : {static_cast<int32_t>(db_num), int32_t{-1}}) {
+    auto it = mm_flushed_.find(key);
+    if (it != mm_flushed_.end()) {
+      clock = std::max(clock, it->second);
+    }
+  }
+  return clock;
+}
+
+// Keep a flush of a database (-1: all) with its clock, drop each index
+// definition of the database with a clock that is not higher, and remove the
+// drop records that the flush covers.
+void SchemaManager::ApplyMMFlush(ValkeyModuleCtx *ctx, int32_t db_num,
+                                 uint64_t clock) {
+  auto &flushed = mm_flushed_[db_num];
+  flushed = std::max(flushed, clock);
+  std::vector<MMKey> to_drop;
+  for (const auto &[db, inner_map] : db_to_index_schemas_) {
+    if (db_num != -1 && static_cast<int32_t>(db) != db_num) {
+      continue;
+    }
+    for (const auto &[name, schema] : inner_map) {
+      if (schema->GetMMClock() <= clock) {
+        to_drop.emplace_back(db, name);
+      }
+    }
+  }
+  for (const auto &[db, name] : to_drop) {
+    auto old_schema = RemoveIndexSchemaInternal(db, name);
+    if (old_schema.ok()) {
+      ValkeySearch::Instance().ScheduleUtilityTask(
+          [s = std::move(old_schema.value())]() mutable { s.reset(); });
+    }
+  }
+  absl::erase_if(mm_dropped_, [db_num, clock](const auto &entry) {
+    return (db_num == -1 ||
+            static_cast<int32_t>(entry.first.first) == db_num) &&
+           entry.second.clock <= clock;
+  });
+  if (!to_drop.empty()) {
+    VMSDK_LOG(NOTICE, ctx) << "Multi-master flush of DB " << db_num
+                           << " with clock " << clock << ": dropped "
+                           << to_drop.size() << " older index schemas";
+  }
+}
+
+// A FLUSHALL or FLUSHDB of a multi-master server with its clock: a flush of a
+// peer, or of this node after its FLUSHDB events. As for the keys, each index
+// definition of the database with a clock that is not higher is dropped on each
+// node, and the flush is kept (RDB section of the drop records), so that an
+// older definition from a peer, the AOF or a merge does not come back. A newer
+// definition stays: the flush removes its older keys with a del for each key,
+// and its FLUSHDB events (between the start and the end) do not drop it.
+void SchemaManager::OnMultiMasterFlush(
+    ValkeyModuleCtx *ctx, uint64_t subevent,
+    const ValkeyModuleMultiMasterFlushInfo *info) {
+  if (subevent == VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_END) {
+    mm_flush_in_progress_ = false;
+    return;
+  }
+  if (subevent != VALKEYMODULE_SUBEVENT_MULTIMASTER_FLUSH_START ||
+      info == nullptr || info->clock == 0) {
+    return;
+  }
+  mm_flush_in_progress_ = true;
+  absl::MutexLock lock(&db_to_index_schemas_mutex_);
+  ApplyMMFlush(ctx, info->dbnum, info->clock);
+}
+
 int SchemaManager::MMDroppedSectionCount() const {
   absl::MutexLock lock(&db_to_index_schemas_mutex_);
-  return mm_dropped_.empty() ? 0 : 1;
+  return mm_dropped_.empty() && mm_flushed_.empty() ? 0 : 1;
 }
 
 absl::Status SchemaManager::SaveMMDropped(ValkeyModuleCtx *ctx, SafeRDB *rdb,
@@ -1075,6 +1170,11 @@ absl::Status SchemaManager::SaveMMDropped(ValkeyModuleCtx *ctx, SafeRDB *rdb,
       entry->set_mm_clock(stamp.clock);
       entry->set_mm_origin(stamp.origin);
     }
+    for (const auto &[db_num, clock] : mm_flushed_) {
+      auto *flush = entries->add_flushes();
+      flush->set_db_num(db_num);
+      flush->set_mm_clock(clock);
+    }
   }
   return rdb->SaveStringBuffer(section.SerializeAsString());
 }
@@ -1088,13 +1188,23 @@ absl::Status SchemaManager::LoadMMDropped(
     loaded[MMKey(entry.db_num(), entry.name())] =
         MMStamp{entry.mm_clock(), entry.mm_origin()};
   }
+  absl::flat_hash_map<int32_t, uint64_t> loaded_flushed;
+  for (const auto &flush : section->mm_dropped_indexes_contents().flushes()) {
+    auto &clock = loaded_flushed[flush.db_num()];
+    clock = std::max(clock, flush.mm_clock());
+  }
   if (staging_indices_due_to_repl_load_.Get()) {
     staged_mm_dropped_ = std::move(loaded);
+    staged_mm_flushed_ = std::move(loaded_flushed);
     return absl::OkStatus();
   }
   absl::MutexLock lock(&db_to_index_schemas_mutex_);
   for (auto &[key, stamp] : loaded) {
     mm_dropped_[key] = std::move(stamp);
+  }
+  for (const auto &[db_num, clock] : loaded_flushed) {
+    auto &flushed = mm_flushed_[db_num];
+    flushed = std::max(flushed, clock);
   }
   return absl::OkStatus();
 }

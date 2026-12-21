@@ -154,6 +154,9 @@ class SchemaManager {
       ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
   void ClearMMDrop(int db_num, absl::string_view name)
       ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
+  void OnMultiMasterFlush(ValkeyModuleCtx *ctx, uint64_t subevent,
+                          const ValkeyModuleMultiMasterFlushInfo *info)
+      ABSL_LOCKS_EXCLUDED(db_to_index_schemas_mutex_);
 
  private:
   absl::Status RemoveAll()
@@ -213,6 +216,17 @@ class SchemaManager {
       ABSL_GUARDED_BY(db_to_index_schemas_mutex_);
   vmsdk::MainThreadAccessGuard<absl::flat_hash_map<MMKey, MMStamp>>
       staged_mm_dropped_;
+  // Multi-master: the clock of the newest flush of each database (-1: all).
+  absl::flat_hash_map<int32_t, uint64_t> mm_flushed_
+      ABSL_GUARDED_BY(db_to_index_schemas_mutex_);
+  vmsdk::MainThreadAccessGuard<absl::flat_hash_map<int32_t, uint64_t>>
+      staged_mm_flushed_;
+  // A multi-master flush is in progress (between its start and end events).
+  vmsdk::MainThreadAccessGuard<bool> mm_flush_in_progress_ = false;
+  uint64_t MMFlushClock(int db_num) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
+  void ApplyMMFlush(ValkeyModuleCtx *ctx, int32_t db_num, uint64_t clock)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(db_to_index_schemas_mutex_);
   absl::Status LoadMMDropped(ValkeyModuleCtx *ctx,
                              std::unique_ptr<data_model::RDBSection> section,
                              SupplementalContentIter &&supplemental_iter)

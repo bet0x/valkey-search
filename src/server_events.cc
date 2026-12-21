@@ -39,6 +39,12 @@ void OnFlushDBCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
   }
 }
 
+void OnMultiMasterFlushCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
+                                uint64_t subevent, void *data) {
+  SchemaManager::Instance().OnMultiMasterFlush(
+      ctx, subevent, static_cast<ValkeyModuleMultiMasterFlushInfo *>(data));
+}
+
 void OnLoadingCallback(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid,
                        uint64_t subevent, void *data) {
   SchemaManager::Instance().OnLoadingCallback(ctx, eid, subevent, data);
@@ -130,6 +136,15 @@ void SubscribeToServerEvents() {
                                       &OnFlushDBCallback);
   ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Shutdown,
                                       &OnShutdownCallback);
+}
+
+// A multi-master server applies each flush to the index definitions with its
+// clock, also on a node that has no index yet (it keeps the flush for a later
+// FT.CREATE or merge of an older definition), so this event is subscribed at
+// load. Other servers refuse it.
+void SubscribeToMultiMasterFlush(ValkeyModuleCtx *ctx) {
+  ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_MultiMasterFlush,
+                                      &OnMultiMasterFlushCallback);
 }
 
 }  // namespace valkey_search::server_events

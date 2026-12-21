@@ -1343,6 +1343,9 @@ absl::Status ValkeySearch::Startup(ValkeyModuleCtx *ctx) {
   SchemaManager::InitInstance(std::make_unique<SchemaManager>(
       ctx, server_events::SubscribeToServerEvents, writer_thread_pool_.get(),
       options::GetUseCoordinator().GetValue() && IsCluster()));
+  if (!options::GetUseCoordinator().GetValue()) {
+    server_events::SubscribeToMultiMasterFlush(ctx);
+  }
   if (options::GetUseCoordinator().GetValue()) {
     coordinator_thread_monitor_ =
         std::make_unique<vmsdk::ThreadGroupCPUMonitor>(kEventEngine);
