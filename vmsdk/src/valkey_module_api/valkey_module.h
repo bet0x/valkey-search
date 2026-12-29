@@ -523,7 +523,7 @@ typedef void (*ValkeyModuleEventLoopOneShotFunc)(void *user_data);
 #define VALKEYMODULE_EVENT_KEY 17
 #define _VALKEYMODULE_EVENT_NEXT \
   18 /* Next event flag, should be updated if a new event added. */
-// Multi-master fork of the server only (bet0x/valkey): a FLUSHALL or FLUSHDB
+// Multi-master fork of the server only (bet0x/valkey-multimaster): a FLUSHALL or FLUSHDB
 // with a multi-master write clock. Other servers refuse the subscription.
 #define VALKEYMODULE_EVENT_MULTIMASTER_FLUSH 24
 
